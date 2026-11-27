@@ -14,7 +14,9 @@ import pyvirtualcam
 CLIP = Path(__file__).resolve().with_name("skull.avi")
 SIZE = (640, 480)
 FPS = 20
-SECONDS = 10
+CAPTURE_SECONDS = 15
+TRIM_SECONDS = 2
+CLIP_SECONDS = CAPTURE_SECONDS - 2 * TRIM_SECONDS
 
 
 def record_clip(destination, stop):
@@ -33,28 +35,36 @@ def record_clip(destination, stop):
         ok, frame = camera.read()
         if not ok:
             raise RuntimeError("Камера не передала изображение.")
-        frame = cv2.resize(frame, SIZE)
         start = time.monotonic()
-        total_frames = SECONDS * FPS
-        index = 0
-        while index < total_frames:
-            if stop.is_set():
+        keep_start = start + TRIM_SECONDS
+        keep_end = start + CAPTURE_SECONDS - TRIM_SECONDS
+        previous = None
+        written = 0
+        elapsed = 0.0
+        while elapsed < CAPTURE_SECONDS:
+            next_slot = int(elapsed * FPS) + 1
+            if stop.wait(max(0, start + next_slot / FPS - time.monotonic())):
                 return False
-            writer.write(frame)
-            index += 1
-            if index == total_frames:
-                break
-            if stop.wait(max(0, start + index / FPS - time.monotonic())):
-                return False
-            ok, image = camera.read()
+            ok, frame = camera.read()
+            now = time.monotonic()
+            elapsed = now - start
             if not ok:
                 raise RuntimeError("Камера перестала передавать изображение.")
-            elapsed_slots = min(total_frames, int((time.monotonic() - start) * FPS))
-            while index < elapsed_slots:
-                writer.write(frame)
-                index += 1
-            frame = cv2.resize(image, SIZE)
-        return not stop.wait(max(0, start + SECONDS - time.monotonic()))
+            if keep_start <= now < keep_end:
+                frame = cv2.resize(frame, SIZE)
+                # Fill missed slots only with frames from the retained interval.
+                target = int((now - keep_start) * FPS)
+                while written < target:
+                    writer.write(previous if previous is not None else frame)
+                    written += 1
+                previous = frame
+
+        if previous is None:
+            raise RuntimeError("Камера не передала кадров в середине записи.")
+        while written < CLIP_SECONDS * FPS:
+            writer.write(previous)
+            written += 1
+        return not stop.is_set()
     finally:
         camera.release()
         if writer is not None:
@@ -72,8 +82,9 @@ def read_clip(path):
             frames.append(frame)
     finally:
         capture.release()
-    if len(frames) != SECONDS * FPS:
-        raise RuntimeError("Не удалось прочитать десятисекундный ролик.")
+    # Accept clips saved by the original ten-second recorder too.
+    if len(frames) not in (10 * FPS, CLIP_SECONDS * FPS):
+        raise RuntimeError("Не удалось прочитать ролик целиком.")
     return frames
 
 
@@ -142,7 +153,7 @@ class SkullApp:
     def grab_clip(self):
         self.close_preview()
         self.recording = True
-        self.record_status.set("Запись · 10 секунд")
+        self.record_status.set(f"Захват · {CAPTURE_SECONDS} секунд")
         self.refresh_buttons()
 
         def save():
